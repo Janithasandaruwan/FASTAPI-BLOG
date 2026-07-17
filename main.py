@@ -1,4 +1,6 @@
 from typing import Annotated
+from contextlib import asynccontextmanager
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi import FastAPI, Request, HTTPException, status, Depends
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -7,18 +9,27 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from schemas import PostCreate, PostResponse, PostUpdate,  UserResponse, UserCreate, UserUpdate
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, selectinload
 
 import models
 from database import get_db, Base, engine
 from schemas import PostCreate, PostResponse
 
 
-# Cretae the database tables if not exist
-Base.metadata.create_all(bind=engine)
+# Create tables using lifespan function
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup: Create tables
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    # Shutdown
+    await engine.dispose()
 
 
-app = FastAPI()
+
+app = FastAPI(lifespan=lifespan)
 
 # Static directory
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -33,10 +44,8 @@ templates = Jinja2Templates(directory="templates")
 # Home page and posts page route
 @app.get("/", include_in_schema= False, name = "home")
 @app.get("/posts", include_in_schema= False, name = "posts")
-def home(request: Request, db: Annotated[Session, Depends(get_db)]):
-    result = db.execute(
-        select(models.Post).order_by(models.Post.date_posted.desc())
-    )
+async def home(request: Request, db: Annotated[AsyncSession, Depends(get_db)]):
+    result = await db.execute(select(models.Post).options(selectinload(models.Post.author)),)
     posts = result.scalars().all()
     return templates.TemplateResponse(
         request, 
@@ -47,8 +56,12 @@ def home(request: Request, db: Annotated[Session, Depends(get_db)]):
 
 # Post page route
 @app.get("/posts/{post_id}", include_in_schema= False)
-def post_page(request: Request, post_id: int, db: Annotated[Session, Depends(get_db)]):
-    result = db.execute(select(models.Post).where(models.Post.id == post_id))
+async def post_page(request: Request, post_id: int, db: Annotated[AsyncSession, Depends(get_db)]):
+    result = await db.execute(
+        select(models.Post)
+        .options(selectinload(models.Post.author))
+        .where(models.Post.id == post_id),
+        )
     post = result.scalars().first()
     if post:
         title = post.title[:50]
@@ -62,11 +75,9 @@ def post_page(request: Request, post_id: int, db: Annotated[Session, Depends(get
 
 # User specific post route
 @app.get("/users/{user_id}/posts", include_in_schema=False, name="user_posts")
-def user_posts_page(request: Request, user_id: int, db: Annotated[Session, Depends(get_db)]):
+async def user_posts_page(request: Request, user_id: int, db: Annotated[AsyncSession, Depends(get_db)]):
     # Check username exists
-    result = db.execute(
-        select(models.User).where(models.User.id == user_id),
-    )
+    result = await db.execute(select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
     if not user:
         raise HTTPException(
@@ -74,8 +85,10 @@ def user_posts_page(request: Request, user_id: int, db: Annotated[Session, Depen
             detail=f"User with id {user_id} not found.",
         )
     
-    result = db.execute(
-        select(models.Post).where(models.Post.user_id == user_id),
+    result = await db.execute(
+        select(models.Post)
+        .options(selectinload(models.Post.author))
+        .where(models.Post.user_id == user_id),
     )
     posts = result.scalars().all() 
     return templates.TemplateResponse(
@@ -87,13 +100,12 @@ def user_posts_page(request: Request, user_id: int, db: Annotated[Session, Depen
 
 
 ################# API Endpoints #################
+#### USERS ####
 # Create a new user
 @app.post("/api/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-def create_user(user: UserCreate, db: Annotated[Session, Depends(get_db)]):
+async def create_user(user: UserCreate, db: Annotated[AsyncSession, Depends(get_db)]):
     # Check if the username already exists
-    result = db.execute(
-        select(models.User).where(models.User.username == user.username),
-    )
+    result = await db.execute(select(models.User).where(models.User.username == user.username))
     existing_user = result.scalars().first()
 
     if existing_user:
@@ -103,9 +115,7 @@ def create_user(user: UserCreate, db: Annotated[Session, Depends(get_db)]):
         )
 
     # Check if the email already exists
-    result = db.execute(
-        select(models.User).where(models.User.email == user.email),
-    )
+    result = await db.execute(select(models.User).where(models.User.email == user.email))
     existing_email = result.scalars().first()
 
     if existing_email:
@@ -119,19 +129,17 @@ def create_user(user: UserCreate, db: Annotated[Session, Depends(get_db)]):
         email=user.email,
     )
     db.add(new_user)
-    db.commit()
-    db.refresh(new_user)
+    await db.commit()
+    await db.refresh(new_user)
 
     return new_user
 
 
 # Get a user by ID
 @app.get("/api/users/{user_id}", response_model=UserResponse)
-def get_user(user_id: int, db: Annotated[Session, Depends(get_db)]):
+async def get_user(user_id: int, db: Annotated[AsyncSession, Depends(get_db)]):
     # Check username exists
-    result = db.execute(
-        select(models.User).where(models.User.id == user_id),
-    )
+    result = await db.execute(select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
 
     if user:
@@ -144,9 +152,9 @@ def get_user(user_id: int, db: Annotated[Session, Depends(get_db)]):
 
 # Update a user by ID
 @app.patch("/api/users/{user_id}", response_model=UserResponse)
-def update_user(user_id: int, user_update: UserUpdate, db: Annotated[Session, Depends(get_db)]):
+async def update_user(user_id: int, user_update: UserUpdate, db: Annotated[AsyncSession, Depends(get_db)]):
     # Check username exists
-    result = db.execute(select(models.User).where(models.User.id == user_id))
+    result = await db.execute(select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
     if not user:
         raise HTTPException(
@@ -156,7 +164,7 @@ def update_user(user_id: int, user_update: UserUpdate, db: Annotated[Session, De
     
     # Check updated user name already exists
     if user_update.username is not None and user_update.username != user.username:
-        result = db.execute(select(models.User).where(models.User.username == user_update.username),)
+        result = await db.execute(select(models.User).where(models.User.username == user_update.username),)
         existing_user = result.scalars().first()
         if existing_user:
             raise HTTPException(
@@ -166,7 +174,7 @@ def update_user(user_id: int, user_update: UserUpdate, db: Annotated[Session, De
     
     # Check updated email already exists
     if user_update.email is not None and user_update.email != user.email:
-        result = db.execute(select(models.User).where(models.User.email == user_update.email),)
+        result = await db.execute(select(models.User).where(models.User.email == user_update.email),)
         existing_email = result.scalars().first()
         if existing_email:
             raise HTTPException(
@@ -181,33 +189,32 @@ def update_user(user_id: int, user_update: UserUpdate, db: Annotated[Session, De
     if user_update.image_file is not None:
         user.image_file = user_update.image_file
 
-    db.commit()
-    db.refresh(user)
+    await db.commit()
+    await db.refresh(user)
     return user
 
 
 # Delete a user by ID
 @app.delete("/api/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_user(user_id: int, db: Annotated[Session, Depends(get_db)]):
+async def delete_user(user_id: int, db: Annotated[AsyncSession, Depends(get_db)]):
     # Check username exists
-    result = db.execute(select(models.User).where(models.User.id == user_id))
+    result = await db.execute(select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"User with id {user_id} not found.",
         )
-    db.delete(user)
-    db.commit()
+    await db.delete(user)
+    await db.commit()
 
 
+#### POSTS ####
 # Get user posts
 @app.get("/api/users/{user_id}/posts", response_model=list[PostResponse])
-def get_user_posts(user_id: int, db: Annotated[Session, Depends(get_db)]):
+async def get_user_posts(user_id: int, db: Annotated[AsyncSession, Depends(get_db)]):
     # Check username exists
-    result = db.execute(
-        select(models.User).where(models.User.id == user_id),
-    )
+    result = await db.execute(select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
     if not user:
         raise HTTPException(
@@ -215,8 +222,10 @@ def get_user_posts(user_id: int, db: Annotated[Session, Depends(get_db)]):
             detail=f"User with id {user_id} not found.",
         )
     
-    result = db.execute(
-        select(models.Post).where(models.Post.user_id == user_id),
+    result = await db.execute(
+        select(models.Post)
+        .options(selectinload(models.Post.author))
+        .where(models.Post.user_id == user_id),
     )
     posts = result.scalars().all() 
     return posts
@@ -224,16 +233,16 @@ def get_user_posts(user_id: int, db: Annotated[Session, Depends(get_db)]):
 
 # Get all posts
 @app.get("/api/posts", response_model=list[PostResponse])
-def get_posts(db: Annotated[Session, Depends(get_db)]):
-    result = db.execute(select(models.Post).order_by(models.Post.date_posted.desc()))
+async def get_posts(db: Annotated[AsyncSession, Depends(get_db)]):
+    result = await db.execute(select(models.Post).order_by(models.Post.date_posted.desc()))
     posts = result.scalars().all()
     return posts
 
 
 # Get a single post by ID
 @app.get("/api/posts/{post_id}", response_model=PostResponse)
-def get_post(post_id: int, db: Annotated[Session, Depends(get_db)]):
-    result = db.execute(select(models.Post).where(models.Post.id == post_id))
+async def get_post(post_id: int, db: Annotated[AsyncSession, Depends(get_db)]):
+    result = await db.execute(select(models.Post).where(models.Post.id == post_id))
     post = result.scalars().first()
     if post:
         return post
@@ -242,14 +251,14 @@ def get_post(post_id: int, db: Annotated[Session, Depends(get_db)]):
 
 # Update full a single post by ID
 @app.put("/api/posts/{post_id}", response_model=PostResponse)
-def update_post_full(post_id: int, post_data: PostCreate, db: Annotated[Session, Depends(get_db)]):
-    result = db.execute(select(models.Post).where(models.Post.id == post_id))
+async def update_post_full(post_id: int, post_data: PostCreate, db: Annotated[AsyncSession, Depends(get_db)]):
+    result = await db.execute(select(models.Post).where(models.Post.id == post_id))
     post = result.scalars().first()
     if not post:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Post with id {post_id} not found")
     
     if post_data.user_id != post.user_id:
-        result = db.execute(select(models.User).where(models.User.id == post_data.user_id))
+        result = await db.execute(select(models.User).where(models.User.id == post_data.user_id))
         user = result.scalars().first()
         if not user:
             raise HTTPException(
@@ -260,15 +269,15 @@ def update_post_full(post_id: int, post_data: PostCreate, db: Annotated[Session,
     post.title = post_data.title
     post.content = post_data.content
     post.user_id = post_data.user_id
-    db.commit()
-    db.refresh(post)
+    await db.commit()
+    await db.refresh(post, attribute_names=["author"])
     return post
 
 
 # Update partial a single post by ID
 @app.patch("/api/posts/{post_id}", response_model=PostResponse)
-def update_post_partial(post_id: int, post_data: PostUpdate, db: Annotated[Session, Depends(get_db)]):
-    result = db.execute(select(models.Post).where(models.Post.id == post_id))
+async def update_post_partial(post_id: int, post_data: PostUpdate, db: Annotated[AsyncSession, Depends(get_db)]):
+    result = await db.execute(select(models.Post).where(models.Post.id == post_id))
     post = result.scalars().first()
     if not post:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Post with id {post_id} not found")
@@ -277,26 +286,26 @@ def update_post_partial(post_id: int, post_data: PostUpdate, db: Annotated[Sessi
     for filed, value in update_data.items():
         setattr(post, filed, value)
 
-    db.commit()
-    db.refresh(post)
+    await db.commit()
+    await db.refresh(post, attribute_names=["author"])
     return post
 
 
 # Delete a posts by ID
 @app.delete("/api/posts", status_code=status.HTTP_204_NO_CONTENT)
-def delete_posts(post_id:int, db: Annotated[Session, Depends(get_db)]):
-    result = db.execute(select(models.Post).where(models.Post.id == post_id))
+async def delete_posts(post_id:int, db: Annotated[AsyncSession, Depends(get_db)]):
+    result = await db.execute(select(models.Post).where(models.Post.id == post_id))
     post = result.scalars().first()
     if not post:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Post with id {post_id} not found")
-    db.delete(post)
-    db.commit()
+    await db.delete(post)
+    await db.commit()
     
 
 # Create a new post
 @app.post("/api/posts", response_model=PostResponse, status_code=status.HTTP_201_CREATED)
-def create_post(post: PostCreate, db: Annotated[Session, Depends(get_db)]):
-    result = db.execute(select(models.User).where(models.User.id == post.user_id))
+async def create_post(post: PostCreate, db: Annotated[AsyncSession, Depends(get_db)]):
+    result = await db.execute(select(models.User).where(models.User.id == post.user_id))
     user = result.scalars().first()
     if not user:
         raise HTTPException(
@@ -310,27 +319,25 @@ def create_post(post: PostCreate, db: Annotated[Session, Depends(get_db)]):
         user_id=post.user_id,
     )
     db.add(new_post)
-    db.commit()
-    db.refresh(new_post)
+    await db.commit()
+    await db.refresh(new_post, attribute_names=["author"])  # Refresh the new_post instance to include the author relationship
     return new_post
 
 
-
+#### EXCEPTION HANDLING ####
 # Handing HTTP exceptions
 @app.exception_handler(StarletteHTTPException)
-def general_http_exception_handler(request: Request, exception: StarletteHTTPException):
+async def general_http_exception_handler(request: Request, exception: StarletteHTTPException):
+    
+    if request.url.path.startswith("/api"):
+        return await http_exception_handler(request, exception)
+    
     message = (
         exception.detail
         if exception.detail
         else "An error occurred. Please check your request and try again."
 
     )
-
-    if request.url.path.startswith("/api"):
-        return JSONResponse(
-            status_code=exception.status_code,
-            content={"detail": message},
-        )
 
     return templates.TemplateResponse(
         request,
@@ -346,12 +353,10 @@ def general_http_exception_handler(request: Request, exception: StarletteHTTPExc
 
  # Hadling validation errors
 @app.exception_handler(RequestValidationError)
-def validation_exception_handler(request: Request, exception: RequestValidationError):
+async def validation_exception_handler(request: Request, exception: RequestValidationError):
     if request.url.path.startswith("/api"):
-        return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            content={"detail": exception.errors()},
-        )
+        return await http_exception_handler(request, exception)
+    
     return templates.TemplateResponse(
         request,
         "error.html",

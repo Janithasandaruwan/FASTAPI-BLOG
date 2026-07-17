@@ -6,3 +6,5 @@
 404 Not Found - Resource doesn't exist(user or post)
 422 Unprocessable Entity - Validation erro (automatic from pydantic)
 
+# Eager Loading in Async SQLAlchemy
+Async SQLAlchemy not supoort lazy loading. 
